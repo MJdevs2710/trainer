@@ -47,6 +47,13 @@ const draNumProcPerNodeWarning = "spec.trainer.numProcPerNode is not set and the
 	"the GPU count is not derived from the ResourceClaimTemplate, so torchrun will use the CPU count. " +
 	"Set numProcPerNode explicitly"
 
+// unrecognizedAcceleratorWarningFmt is emitted on create when numProcPerNode is not set, no
+// accelerator is recognised and the node requests other extended resources: torchrun would start
+// one process per CPU even if one of those resources is an accelerator device.
+const unrecognizedAcceleratorWarningFmt = "spec.trainer.numProcPerNode is not set and none of the extended resources %v " +
+	"is a recognised accelerator, so torchrun will use the CPU count. " +
+	"Set numProcPerNode explicitly if any of them is an accelerator device"
+
 var _ framework.EnforceMLPolicyPlugin = (*Torch)(nil)
 var _ framework.CustomValidationPlugin = (*Torch)(nil)
 
@@ -96,8 +103,9 @@ func (t *Torch) Validate(_ context.Context, runtimeInfo *runtime.Info, oldObj, n
 		}
 	}
 
-	// Warn only on create when the node container has DRA claims but no extended GPU resource
-	// and numProcPerNode is unset, since torchrun would silently fall back to the CPU count.
+	// Warn only on create when numProcPerNode is unset and no accelerator is recognised, but the
+	// node container has DRA claims or other extended resources, since torchrun would silently
+	// fall back to the CPU count.
 	if oldObj == nil {
 		runtimeRes := runtime.ExtractResourcePerNodeFromRuntime(runtimeInfo)
 		resourcesPerNode := ptr.Deref(runtimeRes, corev1.ResourceRequirements{})
@@ -105,8 +113,12 @@ func (t *Torch) Validate(_ context.Context, runtimeInfo *runtime.Info, oldObj, n
 			resourcesPerNode = *jobTrainer.ResourcesPerNode
 		}
 		numProcPerNodeSet := newObj.Spec.Trainer != nil && newObj.Spec.Trainer.NumProcPerNode != nil
-		if runtimeRes != nil && len(runtimeRes.Claims) > 0 && !numProcPerNodeSet && runtime.GetNumGPUPerNode(&resourcesPerNode) == 0 {
-			warnings = append(warnings, draNumProcPerNodeWarning)
+		if !numProcPerNodeSet && runtime.GetNumGPUPerNode(&resourcesPerNode) == 0 && !runtime.HasGPUResource(&resourcesPerNode) {
+			if runtimeRes != nil && len(runtimeRes.Claims) > 0 {
+				warnings = append(warnings, draNumProcPerNodeWarning)
+			} else if unrecognized := runtime.UnrecognizedExtendedResources(&resourcesPerNode); len(unrecognized) > 0 {
+				warnings = append(warnings, fmt.Sprintf(unrecognizedAcceleratorWarningFmt, unrecognized))
+			}
 		}
 	}
 	return warnings, allErrs
@@ -156,7 +168,7 @@ func (t *Torch) EnforceMLPolicy(info *runtime.Info, trainJob *trainer.TrainJob) 
 	}
 	gpuQ := runtime.GetNumGPUPerNode(&resourcesPerNode)
 	// If no GPU is set in resource, calculate numProcPerNode based on CPU.
-	if numProcPerNode.String() == "auto" && gpuQ == 0 {
+	if numProcPerNode.String() == "auto" && gpuQ == 0 && !runtime.HasGPUResource(&resourcesPerNode) {
 		numProcPerNode = intstr.FromInt(max(1, getNumCPUPerNode(&resourcesPerNode)))
 	}
 

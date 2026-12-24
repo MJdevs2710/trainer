@@ -1782,3 +1782,59 @@ func TestValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestMPIEnforceMLPolicyNumProcPerNode(t *testing.T) {
+	cases := map[string]struct {
+		limits             corev1.ResourceList
+		wantNumProcPerNode int32
+	}{
+		"slots follow the GPU count": {
+			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "nvidia.com/gpu": resource.MustParse("4")},
+			wantNumProcPerNode: 4,
+		},
+		"GPU memory does not inflate the slots": {
+			limits: corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("16"),
+				"nvidia.com/gpu":    resource.MustParse("2"),
+				"nvidia.com/gpumem": resource.MustParse("3000"),
+			},
+			wantNumProcPerNode: 2,
+		},
+		"RDMA device on a CPU job keeps one slot": {
+			limits: corev1.ResourceList{
+				corev1.ResourceCPU:          resource.MustParse("16"),
+				"rdma/hca_shared_devices_a": resource.MustParse("1"),
+			},
+			wantNumProcPerNode: 1,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			p, err := New(ctx, utiltesting.NewClientBuilder().Build(), nil, nil)
+			if err != nil {
+				t.Fatalf("Failed to initialize MPI plugin: %v", err)
+			}
+			for range 100 {
+				info := runtime.NewInfo(
+					runtime.WithMLPolicySource(utiltesting.MakeMLPolicyWrapper().
+						WithMLPolicySource(*utiltesting.MakeMLPolicySourceWrapper().
+							MPIPolicy(ptr.To[int32](1), trainer.MPIImplementationOpenMPI, ptr.To("/root/.ssh"), ptr.To(false)).
+							Obj(),
+						).
+						Obj(),
+					),
+				)
+				trainJob := utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
+					Trainer(&trainer.Trainer{ResourcesPerNode: &corev1.ResourceRequirements{Limits: tc.limits}}).
+					Obj()
+				if err := p.(framework.EnforceMLPolicyPlugin).EnforceMLPolicy(info, trainJob); err != nil {
+					t.Fatalf("Unexpected error from EnforceMLPolicy: %v", err)
+				}
+				if diff := gocmp.Diff(tc.wantNumProcPerNode, ptr.Deref(info.RuntimePolicy.MLPolicySource.MPI.NumProcPerNode, 0)); len(diff) != 0 {
+					t.Fatalf("Unexpected MPI numProcPerNode (-want,+got):\n%s", diff)
+				}
+			}
+		})
+	}
+}

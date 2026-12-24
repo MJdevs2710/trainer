@@ -25,6 +25,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
 	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	resourcehelpers "k8s.io/component-helpers/resource"
@@ -391,23 +392,105 @@ func MaxTrainJobNameLength(info *Info, trainJob *trainer.TrainJob) int {
 	return minMaxLen
 }
 
+// nonDeviceCountHints identify resources that quantify something other than a number of
+// devices, such as nvidia.com/gpumem, nvidia.com/gpumem-percentage or volcano.sh/vgpu-cores.
+var nonDeviceCountHints = []string{"mem", "core", "percentage", "tile"}
+
 // GetNumGPUPerNode returns the GPU count if found in container resources.
+// Requests take precedence over limits.
 func GetNumGPUPerNode(res *corev1.ResourceRequirements) int {
 	if res == nil {
 		return 0
 	}
-	gpuQ := numGPU(res.Requests)
-	if limitGpuQ := numGPU(res.Limits); gpuQ == 0 && limitGpuQ > 0 {
-		gpuQ = limitGpuQ
+	if gpuQ := numGPU(res.Requests); gpuQ > 0 {
+		return gpuQ
 	}
-	return gpuQ
+	return numGPU(res.Limits)
 }
 
-func numGPU(resourcePerNode corev1.ResourceList) int {
-	for resName, resQ := range resourcePerNode {
-		if strings.Contains(strings.ToLower(resName.String()), "gpu") {
-			return int(resQ.Value())
+// numGPU returns the number of GPU devices requested in resourceList.
+//
+// A container may request several resources whose names contain "gpu", for example the
+// nvidia.com/gpu, nvidia.com/gpumem and nvidia.com/gpucores trio used by GPU sharing stacks.
+// Only the first is a device count, so names denoting memory, cores, tiles or percentages are
+// skipped. The remaining candidates are visited in sorted order rather than by ranging over the
+// map, whose iteration order is random and would otherwise make the result vary between calls.
+//
+// Unit names are matched instead of enumerating known device plugins, because unit names are
+// few and shared across vendors, whereas resource names are unbounded and include in-house
+// device plugins.
+func numGPU(resourceList corev1.ResourceList) int {
+	for _, name := range slices.Sorted(maps.Keys(resourceList)) {
+		if isGPUDeviceCount(name) {
+			q := resourceList[name]
+			return int(q.Value())
 		}
 	}
 	return 0
+}
+
+// HasGPUResource reports whether res requests a positive quantity of any resource whose name
+// contains "gpu", including the memory or cores of a shared GPU such as nvidia.com/gpumem.
+// GPU sharing stacks such as HAMi add a device count to such Pods at admission, so they still
+// run on a GPU even though GetNumGPUPerNode returns 0.
+func HasGPUResource(res *corev1.ResourceRequirements) bool {
+	if res == nil {
+		return false
+	}
+	for _, list := range []corev1.ResourceList{res.Requests, res.Limits} {
+		for name, q := range list {
+			if strings.Contains(strings.ToLower(name.String()), "gpu") && q.Sign() > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isGPUDeviceCount reports whether name contains "gpu" and is not a memory, cores, tiles or
+// percentage resource.
+func isGPUDeviceCount(name corev1.ResourceName) bool {
+	lowerName := strings.ToLower(name.String())
+	if !strings.Contains(lowerName, "gpu") {
+		return false
+	}
+	// Match the hints against the resource name alone rather than the whole string,
+	// so that a vendor domain such as memverge.com does not disqualify a device count.
+	if _, after, found := strings.Cut(lowerName, "/"); found {
+		lowerName = after
+	}
+	return !hasNonDeviceCountHint(lowerName)
+}
+
+func hasNonDeviceCountHint(name string) bool {
+	name = strings.ToLower(name)
+	return slices.ContainsFunc(nonDeviceCountHints, func(hint string) bool {
+		return strings.Contains(name, hint)
+	})
+}
+
+// UnrecognizedExtendedResources returns, in sorted order, the extended resources in res that
+// are not counted as accelerator devices, for example rdma/hca_shared_devices_a or
+// nvidia.com/mig-1g.10gb.
+func UnrecognizedExtendedResources(res *corev1.ResourceRequirements) []corev1.ResourceName {
+	if res == nil {
+		return nil
+	}
+	unrecognized := sets.New[corev1.ResourceName]()
+	for _, list := range []corev1.ResourceList{res.Requests, res.Limits} {
+		for name := range list {
+			if isExtendedResourceName(name) && !isGPUDeviceCount(name) {
+				unrecognized.Insert(name)
+			}
+		}
+	}
+	return sets.List(unrecognized)
+}
+
+// isExtendedResourceName mirrors the Kubernetes definition: a name that is fully qualified
+// outside the kubernetes.io domain and is not a quota "requests." name.
+func isExtendedResourceName(name corev1.ResourceName) bool {
+	n := name.String()
+	return strings.Contains(n, "/") && !strings.Contains(n, corev1.ResourceDefaultNamespacePrefix) &&
+		!strings.HasPrefix(n, corev1.DefaultResourceRequestsPrefix)
 }

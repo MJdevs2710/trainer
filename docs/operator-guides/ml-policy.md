@@ -45,6 +45,16 @@ mlPolicy:
   torch: {}
 ```
 
+When `numProcPerNode` is not set, the Torch plugin derives `PET_NPROC_PER_NODE` from
+`resourcesPerNode`. If a resource whose name contains `gpu` is requested, such as
+`nvidia.com/gpu` or `amd.com/gpu`, it is set to `auto` and torchrun starts one process per visible
+GPU. Otherwise it is set to the CPU count. Resources that quantify GPU memory, cores, tiles or
+percentages, such as `nvidia.com/gpumem` or `volcano.sh/vgpu-cores`, are not counted as devices.
+
+If the node requests other extended resources and no GPU, for example `nvidia.com/mig-1g.10gb`
+or `habana.ai/gaudi`, the TrainJob is admitted with a warning that torchrun will use the CPU
+count. Set `spec.trainer.numProcPerNode` explicitly for such accelerators.
+
 #### Inject PET_* envs into init/sidecar containers
 
 By default, the Torch plugin injects `PET_*` topology env vars into the main trainer container only.

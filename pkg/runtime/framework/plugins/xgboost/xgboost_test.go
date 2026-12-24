@@ -1114,3 +1114,68 @@ func TestXGBoostEnforceMLPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestXGBoostEnforceMLPolicyNumWorker(t *testing.T) {
+	cases := map[string]struct {
+		limits        corev1.ResourceList
+		wantNumWorker string
+	}{
+		"one worker per GPU": {
+			limits:        corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "nvidia.com/gpu": resource.MustParse("4")},
+			wantNumWorker: "8",
+		},
+		"GPU memory does not inflate the workers": {
+			limits: corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("16"),
+				"nvidia.com/gpu":    resource.MustParse("2"),
+				"nvidia.com/gpumem": resource.MustParse("3000"),
+			},
+			wantNumWorker: "4",
+		},
+		"RDMA device on a CPU job keeps one worker per node": {
+			limits: corev1.ResourceList{
+				corev1.ResourceCPU:          resource.MustParse("16"),
+				"rdma/hca_shared_devices_a": resource.MustParse("1"),
+			},
+			wantNumWorker: "2",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			p, err := New(ctx, utiltesting.NewClientBuilder().Build(), nil, nil)
+			if err != nil {
+				t.Fatalf("Failed to initialize XGBoost plugin: %v", err)
+			}
+			for range 100 {
+				info := runtime.NewInfo(
+					runtime.WithMLPolicySource(utiltesting.MakeMLPolicyWrapper().
+						WithMLPolicySource(*utiltesting.MakeMLPolicySourceWrapper().XGBoostPolicy().Obj()).
+						Obj(),
+					),
+					runtime.WithPodSet(constants.Node, ptr.To(constants.AncestorTrainer), 1, corev1.PodSpec{}, corev1ac.PodSpec().
+						WithContainers(corev1ac.Container().WithName(constants.Node)),
+					),
+				)
+				trainJob := utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
+					Trainer(&trainer.Trainer{
+						NumNodes:         ptr.To[int32](2),
+						ResourcesPerNode: &corev1.ResourceRequirements{Limits: tc.limits},
+					}).
+					Obj()
+				if err := p.(framework.EnforceMLPolicyPlugin).EnforceMLPolicy(info, trainJob); err != nil {
+					t.Fatalf("Unexpected error from EnforceMLPolicy: %v", err)
+				}
+				var gotNumWorker string
+				for _, env := range info.FindContainerByPodSetAncestorContainerName(constants.AncestorTrainer, constants.Node).Env {
+					if ptr.Deref(env.Name, "") == constants.XGBoostEnvNumWorker {
+						gotNumWorker = ptr.Deref(env.Value, "")
+					}
+				}
+				if diff := cmp.Diff(tc.wantNumWorker, gotNumWorker); len(diff) != 0 {
+					t.Fatalf("Unexpected %s (-want,+got):\n%s", constants.XGBoostEnvNumWorker, diff)
+				}
+			}
+		})
+	}
+}

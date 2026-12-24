@@ -1133,3 +1133,185 @@ func TestFindByName(t *testing.T) {
 		})
 	}
 }
+
+func TestGetNumGPUPerNode(t *testing.T) {
+	cases := map[string]struct {
+		res  *corev1.ResourceRequirements
+		want int
+	}{
+		"nil resources": {},
+		"no GPU resources": {
+			res: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("4"),
+					corev1.ResourceMemory: resource.MustParse("8Gi"),
+				},
+			},
+		},
+		"nvidia GPU": {
+			res: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")},
+			},
+			want: 8,
+		},
+		"falls back to limits when requests carry no GPU": {
+			res: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+				Limits:   corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("2")},
+			},
+			want: 2,
+		},
+		"AMD GPU": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"amd.com/gpu": resource.MustParse("4")},
+			},
+			want: 4,
+		},
+		// GPU sharing stacks request a device count alongside memory and core
+		// resources whose names also contain "gpu". Only the device count may win.
+		"HAMi: gpu alongside gpumem": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"nvidia.com/gpu":    resource.MustParse("1"),
+					"nvidia.com/gpumem": resource.MustParse("3000"),
+				},
+			},
+			want: 1,
+		},
+		"HAMi: gpu alongside gpumem-percentage and gpucores": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"nvidia.com/gpu":               resource.MustParse("2"),
+					"nvidia.com/gpumem-percentage": resource.MustParse("50"),
+					"nvidia.com/gpucores":          resource.MustParse("50"),
+				},
+			},
+			want: 2,
+		},
+		"Volcano vGPU: number alongside memory and cores": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"volcano.sh/vgpu-number": resource.MustParse("1"),
+					"volcano.sh/vgpu-memory": resource.MustParse("3000"),
+					"volcano.sh/vgpu-cores":  resource.MustParse("50"),
+				},
+			},
+			want: 1,
+		},
+		"Alibaba: gpu-count alongside gpu-mem": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"aliyun.com/gpu-count": resource.MustParse("2"),
+					"aliyun.com/gpu-mem":   resource.MustParse("4096"),
+				},
+			},
+			want: 2,
+		},
+		"Intel GPU: i915 alongside tiles and millicores": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"gpu.intel.com/i915":       resource.MustParse("1"),
+					"gpu.intel.com/tiles":      resource.MustParse("2"),
+					"gpu.intel.com/millicores": resource.MustParse("500"),
+				},
+			},
+			want: 1,
+		},
+		// Custom device plugins whose names contain "gpu" resolve without being listed.
+		"custom vendor GPU resource": {
+			res: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("4"),
+					"example.com/gpu":  resource.MustParse("3"),
+				},
+			},
+			want: 3,
+		},
+		"NVIDIA time-sliced GPU resource": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"nvidia.com/gpu.shared": resource.MustParse("4")},
+			},
+			want: 4,
+		},
+		"vendor domain containing a hint word": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"memverge.com/gpu": resource.MustParse("2")},
+			},
+			want: 2,
+		},
+		// A memory-only request declares no device count, so 0 is correct.
+		"GPU memory without a device count": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"nvidia.com/gpumem": resource.MustParse("3000")},
+			},
+		},
+		// CPU jobs that request RDMA devices must keep the CPU count.
+		"RDMA device on a CPU job": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU:          resource.MustParse("16"),
+					"rdma/hca_shared_devices_a": resource.MustParse("1"),
+				},
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			// Repeated because the previous implementation ranged over the resource map and
+			// returned a value that varied with map iteration order.
+			for range 100 {
+				if diff := cmp.Diff(tc.want, GetNumGPUPerNode(tc.res)); len(diff) != 0 {
+					t.Fatalf("Unexpected GPU count (-want,+got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
+func TestUnrecognizedExtendedResources(t *testing.T) {
+	cases := map[string]struct {
+		res  *corev1.ResourceRequirements
+		want []corev1.ResourceName
+	}{
+		"nil resources": {},
+		"native resources only": {
+			res: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:         resource.MustParse("4"),
+					corev1.ResourceMemory:      resource.MustParse("8Gi"),
+					"hugepages-2Mi":            resource.MustParse("1Gi"),
+					"kubernetes.io/example":    resource.MustParse("1"),
+					"requests.example.com/foo": resource.MustParse("1"),
+				},
+			},
+		},
+		"GPU device counts are left out": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"nvidia.com/gpu":  resource.MustParse("1"),
+					"example.com/gpu": resource.MustParse("1"),
+				},
+			},
+		},
+		"unrecognised extended resources from requests and limits, sorted": {
+			res: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:          resource.MustParse("16"),
+					"rdma/hca_shared_devices_a": resource.MustParse("1"),
+				},
+				Limits: corev1.ResourceList{
+					"rdma/hca_shared_devices_a": resource.MustParse("1"),
+					"nvidia.com/mig-1g.10gb":    resource.MustParse("1"),
+				},
+			},
+			want: []corev1.ResourceName{"nvidia.com/mig-1g.10gb", "rdma/hca_shared_devices_a"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, UnrecognizedExtendedResources(tc.res), cmpopts.EquateEmpty()); len(diff) != 0 {
+				t.Errorf("Unexpected extended resources (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}

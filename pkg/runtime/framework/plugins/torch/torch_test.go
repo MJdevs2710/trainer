@@ -2342,6 +2342,86 @@ func TestTorchEnforceMLPolicy(t *testing.T) {
 	}
 }
 
+func TestTorchEnforceMLPolicyNumProcPerNode(t *testing.T) {
+	cases := map[string]struct {
+		limits             corev1.ResourceList
+		numProcPerNode     *int32
+		wantNumProcPerNode string
+	}{
+		"GPU keeps auto": {
+			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "nvidia.com/gpu": resource.MustParse("1")},
+			wantNumProcPerNode: "auto",
+		},
+		"GPU alongside GPU memory keeps auto": {
+			limits: corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("16"),
+				"nvidia.com/gpu":    resource.MustParse("2"),
+				"nvidia.com/gpumem": resource.MustParse("3000"),
+			},
+			wantNumProcPerNode: "auto",
+		},
+		// HAMi adds nvidia.com/gpu to such Pods at admission, so they still run on a GPU.
+		"GPU memory alone keeps auto": {
+			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "nvidia.com/gpumem": resource.MustParse("3000")},
+			wantNumProcPerNode: "auto",
+		},
+		"CPU only uses the CPU count": {
+			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16")},
+			wantNumProcPerNode: "16",
+		},
+		"RDMA device on a CPU job uses the CPU count": {
+			limits: corev1.ResourceList{
+				corev1.ResourceCPU:          resource.MustParse("16"),
+				"rdma/hca_shared_devices_a": resource.MustParse("1"),
+			},
+			wantNumProcPerNode: "16",
+		},
+		"numProcPerNode set on the TrainJob wins": {
+			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "rdma/hca_shared_devices_a": resource.MustParse("1")},
+			numProcPerNode:     ptr.To[int32](2),
+			wantNumProcPerNode: "2",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			p, err := New(ctx, utiltesting.NewClientBuilder().Build(), nil, nil)
+			if err != nil {
+				t.Fatalf("Failed to initialize Torch plugin: %v", err)
+			}
+			for range 100 {
+				info := runtime.NewInfo(
+					runtime.WithMLPolicySource(utiltesting.MakeMLPolicyWrapper().
+						WithMLPolicySource(*utiltesting.MakeMLPolicySourceWrapper().TorchPolicy().Obj()).
+						Obj(),
+					),
+					runtime.WithPodSet(constants.Node, ptr.To(constants.AncestorTrainer), 1, corev1.PodSpec{}, corev1ac.PodSpec().
+						WithContainers(corev1ac.Container().WithName(constants.Node)),
+					),
+				)
+				trainJob := utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
+					Trainer(&trainer.Trainer{
+						NumProcPerNode:   tc.numProcPerNode,
+						ResourcesPerNode: &corev1.ResourceRequirements{Limits: tc.limits},
+					}).
+					Obj()
+				if err := p.(framework.EnforceMLPolicyPlugin).EnforceMLPolicy(info, trainJob); err != nil {
+					t.Fatalf("Unexpected error from EnforceMLPolicy: %v", err)
+				}
+				var gotNumProcPerNode string
+				for _, env := range info.FindContainerByPodSetAncestorContainerName(constants.AncestorTrainer, constants.Node).Env {
+					if ptr.Deref(env.Name, "") == constants.TorchEnvNumProcPerNode {
+						gotNumProcPerNode = ptr.Deref(env.Value, "")
+					}
+				}
+				if diff := cmp.Diff(tc.wantNumProcPerNode, gotNumProcPerNode); len(diff) != 0 {
+					t.Fatalf("Unexpected %s (-want,+got):\n%s", constants.TorchEnvNumProcPerNode, diff)
+				}
+			}
+		})
+	}
+}
+
 // draNodeInfo builds a Torch runtime Info whose node container carries the given resources.
 func draNodeInfo(res *corev1ac.ResourceRequirementsApplyConfiguration) *runtime.Info {
 	return runtime.NewInfo(
@@ -2909,6 +2989,73 @@ func TestTorchValidate(t *testing.T) {
 				WithClaims(corev1ac.ResourceClaim().WithName("gpu")).
 				WithLimits(corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("2")}),
 			),
+			newObj: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
+				Trainer(utiltesting.MakeTrainJobTrainerWrapper().Obj()).
+				Obj(),
+		},
+		"warning on create when an unrecognised extended resource is requested and numProcPerNode is unset": {
+			info: draNodeInfo(corev1ac.ResourceRequirements().
+				WithLimits(corev1.ResourceList{
+					corev1.ResourceCPU:       resource.MustParse("16"),
+					"nvidia.com/mig-1g.10gb": resource.MustParse("1"),
+				}),
+			),
+			newObj: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
+				Trainer(utiltesting.MakeTrainJobTrainerWrapper().Obj()).
+				Obj(),
+			wantWarnings: admission.Warnings{fmt.Sprintf(unrecognizedAcceleratorWarningFmt, []corev1.ResourceName{"nvidia.com/mig-1g.10gb"})},
+		},
+		"warning lists the TrainJob resourcesPerNode, which override the runtime": {
+			info: draNodeInfo(corev1ac.ResourceRequirements().
+				WithLimits(corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}),
+			),
+			newObj: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
+				Trainer(utiltesting.MakeTrainJobTrainerWrapper().
+					Container("test:image", nil, nil, corev1.ResourceList{
+						corev1.ResourceCPU:          resource.MustParse("16"),
+						"rdma/hca_shared_devices_a": resource.MustParse("1"),
+						"habana.ai/gaudi":           resource.MustParse("8"),
+					}).
+					Obj(),
+				).
+				Obj(),
+			wantWarnings: admission.Warnings{fmt.Sprintf(unrecognizedAcceleratorWarningFmt, []corev1.ResourceName{"habana.ai/gaudi", "rdma/hca_shared_devices_a"})},
+		},
+		"no unrecognised accelerator warning when numProcPerNode is set": {
+			info: draNodeInfo(corev1ac.ResourceRequirements().
+				WithLimits(corev1.ResourceList{"nvidia.com/mig-1g.10gb": resource.MustParse("1")}),
+			),
+			newObj: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
+				Trainer(utiltesting.MakeTrainJobTrainerWrapper().NumProcPerNode(1).Obj()).
+				Obj(),
+		},
+		"no unrecognised accelerator warning when a GPU is requested": {
+			info: draNodeInfo(corev1ac.ResourceRequirements().
+				WithLimits(corev1.ResourceList{
+					"nvidia.com/gpu":            resource.MustParse("1"),
+					"nvidia.com/gpumem":         resource.MustParse("3000"),
+					"rdma/hca_shared_devices_a": resource.MustParse("1"),
+				}),
+			),
+			newObj: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
+				Trainer(utiltesting.MakeTrainJobTrainerWrapper().Obj()).
+				Obj(),
+		},
+		"no unrecognised accelerator warning for a CPU-only job": {
+			info: draNodeInfo(corev1ac.ResourceRequirements().
+				WithLimits(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16")}),
+			),
+			newObj: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
+				Trainer(utiltesting.MakeTrainJobTrainerWrapper().Obj()).
+				Obj(),
+		},
+		"no unrecognised accelerator warning on update": {
+			info: draNodeInfo(corev1ac.ResourceRequirements().
+				WithLimits(corev1.ResourceList{"nvidia.com/mig-1g.10gb": resource.MustParse("1")}),
+			),
+			oldObj: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
+				Trainer(utiltesting.MakeTrainJobTrainerWrapper().Obj()).
+				Obj(),
 			newObj: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
 				Trainer(utiltesting.MakeTrainJobTrainerWrapper().Obj()).
 				Obj(),
