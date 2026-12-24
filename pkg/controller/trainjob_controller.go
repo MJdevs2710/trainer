@@ -137,7 +137,15 @@ func (r *TrainJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if !equality.Semantic.DeepEqual(trainJob.Status, prevTrainJob.Status) {
 		// TODO(astefanutti): Consider using SSA once controller-runtime client has SSA support
 		// for sub-resources. See: https://github.com/kubernetes-sigs/controller-runtime/issues/3183
-		err = errors.Join(err, r.client.Status().Patch(ctx, &trainJob, client.MergeFrom(prevTrainJob)))
+		// The optimistic lock rejects a patch computed from a stale TrainJob, so a condition
+		// transition is persisted, and its Event recorded, only once. The conflict error
+		// requeues the TrainJob, which is then reconciled from its latest version.
+		patch := client.MergeFromWithOptions(prevTrainJob, client.MergeFromWithOptimisticLock{})
+		if patchErr := r.client.Status().Patch(ctx, &trainJob, patch); patchErr != nil {
+			err = errors.Join(err, patchErr)
+		} else {
+			r.recordConditionTransitions(&trainJob, prevTrainJob.Status.Conditions)
+		}
 	}
 
 	if deadlineResult.RequeueAfter > 0 {
