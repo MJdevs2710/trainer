@@ -29,6 +29,7 @@ import (
 	"k8s.io/utils/ptr"
 	jobsetv1alpha2ac "sigs.k8s.io/jobset/client-go/applyconfiguration/jobset/v1alpha2"
 
+	configapi "github.com/kubeflow/trainer/v2/pkg/apis/config/v1alpha1"
 	trainer "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	"github.com/kubeflow/trainer/v2/pkg/constants"
 	jobsetplgconsts "github.com/kubeflow/trainer/v2/pkg/runtime/framework/plugins/jobset/constants"
@@ -1167,6 +1168,60 @@ func TestGetNumGPUPerNode(t *testing.T) {
 			},
 			want: 4,
 		},
+		"NVIDIA MIG slice": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU:       resource.MustParse("16"),
+					"nvidia.com/mig-1g.10gb": resource.MustParse("1"),
+				},
+			},
+			want: 1,
+		},
+		"every NVIDIA MIG profile counts as a device": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"nvidia.com/mig-1g.10gb": resource.MustParse("2"),
+					"nvidia.com/mig-3g.40gb": resource.MustParse("1"),
+				},
+			},
+			want: 3,
+		},
+		"NVIDIA MIG profile with media extensions": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"nvidia.com/mig-1g.10gb+me": resource.MustParse("1")},
+			},
+			want: 1,
+		},
+		"Intel Gaudi": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("16"),
+					"habana.ai/gaudi":  resource.MustParse("8"),
+				},
+			},
+			want: 8,
+		},
+		"AWS Neuron devices": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"aws.amazon.com/neuron": resource.MustParse("1")},
+			},
+			want: 1,
+		},
+		"AWS Neuron cores are a device count, not a cores hint": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"aws.amazon.com/neuroncore": resource.MustParse("2")},
+			},
+			want: 2,
+		},
+		"MIG slice alongside an RDMA device": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"nvidia.com/mig-3g.40gb":    resource.MustParse("1"),
+					"rdma/hca_shared_devices_a": resource.MustParse("1"),
+				},
+			},
+			want: 1,
+		},
 		// GPU sharing stacks request a device count alongside memory and core
 		// resources whose names also contain "gpu". Only the device count may win.
 		"HAMi: gpu alongside gpumem": {
@@ -1285,11 +1340,13 @@ func TestUnrecognizedExtendedResources(t *testing.T) {
 				},
 			},
 		},
-		"GPU device counts are left out": {
+		"recognised accelerators are left out": {
 			res: &corev1.ResourceRequirements{
 				Limits: corev1.ResourceList{
-					"nvidia.com/gpu":  resource.MustParse("1"),
-					"example.com/gpu": resource.MustParse("1"),
+					"nvidia.com/gpu":         resource.MustParse("1"),
+					"example.com/gpu":        resource.MustParse("1"),
+					"nvidia.com/mig-1g.10gb": resource.MustParse("1"),
+					"habana.ai/gaudi":        resource.MustParse("1"),
 				},
 			},
 		},
@@ -1301,16 +1358,104 @@ func TestUnrecognizedExtendedResources(t *testing.T) {
 				},
 				Limits: corev1.ResourceList{
 					"rdma/hca_shared_devices_a": resource.MustParse("1"),
-					"nvidia.com/mig-1g.10gb":    resource.MustParse("1"),
+					"acme.com/npu":              resource.MustParse("1"),
 				},
 			},
-			want: []corev1.ResourceName{"nvidia.com/mig-1g.10gb", "rdma/hca_shared_devices_a"},
+			want: []corev1.ResourceName{"acme.com/npu", "rdma/hca_shared_devices_a"},
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			if diff := cmp.Diff(tc.want, UnrecognizedExtendedResources(tc.res), cmpopts.EquateEmpty()); len(diff) != 0 {
 				t.Errorf("Unexpected extended resources (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestAcceleratorResourcesFromConfig(t *testing.T) {
+	cases := map[string]struct {
+		cfg  *configapi.Configuration
+		res  *corev1.ResourceRequirements
+		want int
+	}{
+		"nil configuration uses the defaults": {
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"nvidia.com/mig-1g.10gb": resource.MustParse("1")},
+			},
+			want: 1,
+		},
+		"unset resourceNames uses the defaults": {
+			cfg: &configapi.Configuration{Accelerators: &configapi.Accelerators{}},
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"habana.ai/gaudi": resource.MustParse("8")},
+			},
+			want: 8,
+		},
+		"custom accelerator name": {
+			cfg: &configapi.Configuration{Accelerators: &configapi.Accelerators{
+				ResourceNames: []string{"example.com/npu"},
+			}},
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("16"),
+					"example.com/npu":  resource.MustParse("4"),
+				},
+			},
+			want: 4,
+		},
+		"custom accelerator prefix sums every match": {
+			cfg: &configapi.Configuration{Accelerators: &configapi.Accelerators{
+				ResourceNames: []string{"example.com/npu-*"},
+			}},
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"example.com/npu-small": resource.MustParse("1"),
+					"example.com/npu-large": resource.MustParse("2"),
+				},
+			},
+			want: 3,
+		},
+		"prefix skips memory resources": {
+			cfg: &configapi.Configuration{Accelerators: &configapi.Accelerators{
+				ResourceNames: []string{"example.com/npu-*"},
+			}},
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"example.com/npu-small":  resource.MustParse("1"),
+					"example.com/npu-memory": resource.MustParse("4096"),
+				},
+			},
+			want: 1,
+		},
+		"the list replaces the defaults": {
+			cfg: &configapi.Configuration{Accelerators: &configapi.Accelerators{
+				ResourceNames: []string{"example.com/npu"},
+			}},
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"habana.ai/gaudi": resource.MustParse("8")},
+			},
+		},
+		"resources containing gpu are counted without being listed": {
+			cfg: &configapi.Configuration{Accelerators: &configapi.Accelerators{
+				ResourceNames: []string{},
+			}},
+			res: &corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"nvidia.com/gpu":    resource.MustParse("2"),
+					"nvidia.com/gpumem": resource.MustParse("3000"),
+				},
+			},
+			want: 2,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := AcceleratorResourcesFromConfig(tc.cfg)
+			for range 100 {
+				if diff := cmp.Diff(tc.want, a.NumPerNode(tc.res)); len(diff) != 0 {
+					t.Fatalf("Unexpected accelerator count (-want,+got):\n%s", diff)
+				}
 			}
 		})
 	}

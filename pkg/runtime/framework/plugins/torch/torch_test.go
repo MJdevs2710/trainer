@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 	jobsetv1alpha2ac "sigs.k8s.io/jobset/client-go/applyconfiguration/jobset/v1alpha2"
 
+	configapi "github.com/kubeflow/trainer/v2/pkg/apis/config/v1alpha1"
 	trainer "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	"github.com/kubeflow/trainer/v2/pkg/constants"
 	"github.com/kubeflow/trainer/v2/pkg/runtime"
@@ -2344,10 +2345,62 @@ func TestTorchEnforceMLPolicy(t *testing.T) {
 
 func TestTorchEnforceMLPolicyNumProcPerNode(t *testing.T) {
 	cases := map[string]struct {
+		cfg                *configapi.Configuration
 		limits             corev1.ResourceList
 		numProcPerNode     *int32
 		wantNumProcPerNode string
 	}{
+		"MIG slice starts one process": {
+			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "nvidia.com/mig-1g.10gb": resource.MustParse("1")},
+			wantNumProcPerNode: "1",
+		},
+		"two MIG profiles start one process per slice": {
+			limits: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("16"),
+				"nvidia.com/mig-1g.10gb": resource.MustParse("1"),
+				"nvidia.com/mig-2g.20gb": resource.MustParse("1"),
+			},
+			wantNumProcPerNode: "2",
+		},
+		"Gaudi starts one process per device": {
+			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "habana.ai/gaudi": resource.MustParse("8")},
+			wantNumProcPerNode: "8",
+		},
+		"Neuron starts one process per device": {
+			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "aws.amazon.com/neuron": resource.MustParse("1")},
+			wantNumProcPerNode: "1",
+		},
+		"Neuron cores start one process per core": {
+			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "aws.amazon.com/neuroncore": resource.MustParse("2")},
+			wantNumProcPerNode: "2",
+		},
+		"MIG slice alongside an RDMA device starts one process": {
+			limits: corev1.ResourceList{
+				corev1.ResourceCPU:          resource.MustParse("16"),
+				"nvidia.com/mig-1g.10gb":    resource.MustParse("1"),
+				"rdma/hca_shared_devices_a": resource.MustParse("1"),
+			},
+			wantNumProcPerNode: "1",
+		},
+		"accelerator added in the configuration": {
+			cfg: &configapi.Configuration{Accelerators: &configapi.Accelerators{
+				ResourceNames: []string{"example.com/npu"},
+			}},
+			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "example.com/npu": resource.MustParse("4")},
+			wantNumProcPerNode: "4",
+		},
+		"accelerator left out of the configuration uses the CPU count": {
+			cfg: &configapi.Configuration{Accelerators: &configapi.Accelerators{
+				ResourceNames: []string{"example.com/npu"},
+			}},
+			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "habana.ai/gaudi": resource.MustParse("8")},
+			wantNumProcPerNode: "16",
+		},
+		"GPU keeps auto when the configuration is empty": {
+			cfg:                &configapi.Configuration{Accelerators: &configapi.Accelerators{ResourceNames: []string{}}},
+			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "nvidia.com/gpu": resource.MustParse("2")},
+			wantNumProcPerNode: "auto",
+		},
 		"GPU keeps auto": {
 			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "nvidia.com/gpu": resource.MustParse("1")},
 			wantNumProcPerNode: "auto",
@@ -2385,7 +2438,7 @@ func TestTorchEnforceMLPolicyNumProcPerNode(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			_, ctx := ktesting.NewTestContext(t)
-			p, err := New(ctx, utiltesting.NewClientBuilder().Build(), nil, nil)
+			p, err := New(ctx, utiltesting.NewClientBuilder().Build(), nil, tc.cfg)
 			if err != nil {
 				t.Fatalf("Failed to initialize Torch plugin: %v", err)
 			}
@@ -2456,6 +2509,7 @@ func TestTorchValidate(t *testing.T) {
 		newObj       *trainer.TrainJob
 		wantError    field.ErrorList
 		wantWarnings admission.Warnings
+		cfg          *configapi.Configuration
 	}{
 		"no action when info is nil": {
 			info: nil,
@@ -2996,9 +3050,43 @@ func TestTorchValidate(t *testing.T) {
 		"warning on create when an unrecognised extended resource is requested and numProcPerNode is unset": {
 			info: draNodeInfo(corev1ac.ResourceRequirements().
 				WithLimits(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("16"),
+					"acme.com/npu":     resource.MustParse("1"),
+				}),
+			),
+			newObj: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
+				Trainer(utiltesting.MakeTrainJobTrainerWrapper().Obj()).
+				Obj(),
+			wantWarnings: admission.Warnings{fmt.Sprintf(unrecognizedAcceleratorWarningFmt, []corev1.ResourceName{"acme.com/npu"})},
+		},
+		"no warning for a MIG slice, which is a recognised accelerator by default": {
+			info: draNodeInfo(corev1ac.ResourceRequirements().
+				WithLimits(corev1.ResourceList{
 					corev1.ResourceCPU:       resource.MustParse("16"),
 					"nvidia.com/mig-1g.10gb": resource.MustParse("1"),
 				}),
+			),
+			newObj: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
+				Trainer(utiltesting.MakeTrainJobTrainerWrapper().Obj()).
+				Obj(),
+		},
+		"no warning for an accelerator added in the configuration": {
+			cfg: &configapi.Configuration{Accelerators: &configapi.Accelerators{
+				ResourceNames: []string{"acme.com/npu"},
+			}},
+			info: draNodeInfo(corev1ac.ResourceRequirements().
+				WithLimits(corev1.ResourceList{"acme.com/npu": resource.MustParse("1")}),
+			),
+			newObj: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
+				Trainer(utiltesting.MakeTrainJobTrainerWrapper().Obj()).
+				Obj(),
+		},
+		"warning for a MIG slice when the configuration leaves MIG out": {
+			cfg: &configapi.Configuration{Accelerators: &configapi.Accelerators{
+				ResourceNames: []string{"acme.com/npu"},
+			}},
+			info: draNodeInfo(corev1ac.ResourceRequirements().
+				WithLimits(corev1.ResourceList{"nvidia.com/mig-1g.10gb": resource.MustParse("1")}),
 			),
 			newObj: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
 				Trainer(utiltesting.MakeTrainJobTrainerWrapper().Obj()).
@@ -3014,16 +3102,16 @@ func TestTorchValidate(t *testing.T) {
 					Container("test:image", nil, nil, corev1.ResourceList{
 						corev1.ResourceCPU:          resource.MustParse("16"),
 						"rdma/hca_shared_devices_a": resource.MustParse("1"),
-						"habana.ai/gaudi":           resource.MustParse("8"),
+						"acme.com/npu":              resource.MustParse("8"),
 					}).
 					Obj(),
 				).
 				Obj(),
-			wantWarnings: admission.Warnings{fmt.Sprintf(unrecognizedAcceleratorWarningFmt, []corev1.ResourceName{"habana.ai/gaudi", "rdma/hca_shared_devices_a"})},
+			wantWarnings: admission.Warnings{fmt.Sprintf(unrecognizedAcceleratorWarningFmt, []corev1.ResourceName{"acme.com/npu", "rdma/hca_shared_devices_a"})},
 		},
 		"no unrecognised accelerator warning when numProcPerNode is set": {
 			info: draNodeInfo(corev1ac.ResourceRequirements().
-				WithLimits(corev1.ResourceList{"nvidia.com/mig-1g.10gb": resource.MustParse("1")}),
+				WithLimits(corev1.ResourceList{"acme.com/npu": resource.MustParse("1")}),
 			),
 			newObj: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
 				Trainer(utiltesting.MakeTrainJobTrainerWrapper().NumProcPerNode(1).Obj()).
@@ -3051,7 +3139,7 @@ func TestTorchValidate(t *testing.T) {
 		},
 		"no unrecognised accelerator warning on update": {
 			info: draNodeInfo(corev1ac.ResourceRequirements().
-				WithLimits(corev1.ResourceList{"nvidia.com/mig-1g.10gb": resource.MustParse("1")}),
+				WithLimits(corev1.ResourceList{"acme.com/npu": resource.MustParse("1")}),
 			),
 			oldObj: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
 				Trainer(utiltesting.MakeTrainJobTrainerWrapper().Obj()).
@@ -3076,7 +3164,7 @@ func TestTorchValidate(t *testing.T) {
 			var cancel func()
 			ctx, cancel = context.WithCancel(ctx)
 			t.Cleanup(cancel)
-			p, err := New(ctx, utiltesting.NewClientBuilder().Build(), nil, nil)
+			p, err := New(ctx, utiltesting.NewClientBuilder().Build(), nil, tc.cfg)
 			if err != nil {
 				t.Fatalf("Failed to initialize Torch plugin: %v", err)
 			}

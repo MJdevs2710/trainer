@@ -46,14 +46,44 @@ mlPolicy:
 ```
 
 When `numProcPerNode` is not set, the Torch plugin derives `PET_NPROC_PER_NODE` from
-`resourcesPerNode`. If a resource whose name contains `gpu` is requested, such as
-`nvidia.com/gpu` or `amd.com/gpu`, it is set to `auto` and torchrun starts one process per visible
-GPU. Otherwise it is set to the CPU count. Resources that quantify GPU memory, cores, tiles or
-percentages, such as `nvidia.com/gpumem` or `volcano.sh/vgpu-cores`, are not counted as devices.
+`resourcesPerNode`:
 
-If the node requests other extended resources and no GPU, for example `nvidia.com/mig-1g.10gb`
-or `habana.ai/gaudi`, the TrainJob is admitted with a warning that torchrun will use the CPU
-count. Set `spec.trainer.numProcPerNode` explicitly for such accelerators.
+- If a resource whose name contains `gpu` is requested, such as `nvidia.com/gpu` or
+  `amd.com/gpu`, it is set to `auto` and torchrun starts one process per visible GPU.
+- If an accelerator listed in the controller's `accelerators.resourceNames` is requested, it is
+  set to the number of devices, for example `1` for `nvidia.com/mig-1g.10gb: 1` or `8` for
+  `habana.ai/gaudi: 8`.
+- Otherwise it is set to the CPU count.
+
+Resources that quantify GPU memory, cores, tiles or percentages, such as `nvidia.com/gpumem` or
+`volcano.sh/vgpu-cores`, are not counted as devices. The MPI, XGBoost and Flux plugins use the
+same device count for MPI slots, `DMLC_NUM_WORKER` and Flux `-g`.
+
+If the node requests other extended resources and no accelerator, the TrainJob is admitted with a
+warning that torchrun will use the CPU count. Set `spec.trainer.numProcPerNode` explicitly, or add
+the resource to `accelerators.resourceNames`.
+
+#### Configure accelerator resource names
+
+By default, NVIDIA MIG slices (`nvidia.com/mig-*`), Intel Gaudi (`habana.ai/gaudi`) and AWS Neuron
+(`aws.amazon.com/neuron`, `aws.amazon.com/neuroncore`, `aws.amazon.com/neurondevice`) are
+recognised as accelerators. To recognise an in-house device plugin, set
+`accelerators.resourceNames` in the Trainer controller configuration (`manager.config.accelerators`
+in the Helm chart). An entry ending in `*` matches a prefix. The list replaces the defaults, so
+include them to keep them:
+
+```yaml
+apiVersion: config.trainer.kubeflow.org/v1alpha1
+kind: Configuration
+accelerators:
+  resourceNames:
+    - nvidia.com/mig-*
+    - habana.ai/gaudi
+    - aws.amazon.com/neuron
+    - aws.amazon.com/neuroncore
+    - aws.amazon.com/neurondevice
+    - example.com/npu
+```
 
 #### Inject PET_* envs into init/sidecar containers
 

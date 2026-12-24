@@ -260,6 +260,29 @@ clientConnection:
 		t.Fatal(err)
 	}
 
+	acceleratorsConfig := filepath.Join(tmpDir, "accelerators.yaml")
+	if err := os.WriteFile(acceleratorsConfig, []byte(`
+apiVersion: config.trainer.kubeflow.org/v1alpha1
+kind: Configuration
+accelerators:
+  resourceNames:
+  - nvidia.com/mig-*
+  - example.com/npu
+`), os.FileMode(0600)); err != nil {
+		t.Fatal(err)
+	}
+
+	invalidAcceleratorsConfig := filepath.Join(tmpDir, "invalid-accelerators.yaml")
+	if err := os.WriteFile(invalidAcceleratorsConfig, []byte(`
+apiVersion: config.trainer.kubeflow.org/v1alpha1
+kind: Configuration
+accelerators:
+  resourceNames:
+  - npu
+`), os.FileMode(0600)); err != nil {
+		t.Fatal(err)
+	}
+
 	malformedYAMLConfig := filepath.Join(tmpDir, "malformed.yaml")
 	if err := os.WriteFile(malformedYAMLConfig, []byte(`
 this is not: valid: yaml: content
@@ -288,6 +311,16 @@ this is not: valid: yaml: content
 		Port:  ptr.To[int32](10443),
 		QPS:   ptr.To[float32](5),
 		Burst: ptr.To[int32](10),
+	}
+
+	defaultAccelerators := &configapi.Accelerators{
+		ResourceNames: []string{
+			"nvidia.com/mig-*",
+			"habana.ai/gaudi",
+			"aws.amazon.com/neuron",
+			"aws.amazon.com/neuroncore",
+			"aws.amazon.com/neurondevice",
+		},
 	}
 
 	defaultWebhook := configapi.ControllerWebhook{
@@ -343,6 +376,7 @@ this is not: valid: yaml: content
 			name:       "default config",
 			configFile: "",
 			wantConfiguration: configapi.Configuration{
+				Accelerators:     defaultAccelerators,
 				Webhook:          defaultWebhook,
 				Metrics:          defaultMetrics,
 				Health:           defaultHealth,
@@ -356,6 +390,7 @@ this is not: valid: yaml: content
 			name:       "empty config file",
 			configFile: emptyConfig,
 			wantConfiguration: configapi.Configuration{
+				Accelerators:     defaultAccelerators,
 				TypeMeta:         typeMeta,
 				Webhook:          defaultWebhook,
 				Metrics:          defaultMetrics,
@@ -385,7 +420,8 @@ this is not: valid: yaml: content
 			name:       "custom overwrite config",
 			configFile: customOverwriteConfig,
 			wantConfiguration: configapi.Configuration{
-				TypeMeta: typeMeta,
+				Accelerators: defaultAccelerators,
+				TypeMeta:     typeMeta,
 				Webhook: configapi.ControllerWebhook{
 					Port: ptr.To[int32](9444),
 				},
@@ -424,6 +460,7 @@ this is not: valid: yaml: content
 			name:       "leader election config",
 			configFile: leaderElectionConfig,
 			wantConfiguration: configapi.Configuration{
+				Accelerators:     defaultAccelerators,
 				TypeMeta:         typeMeta,
 				Webhook:          defaultWebhook,
 				Metrics:          defaultMetrics,
@@ -466,6 +503,7 @@ this is not: valid: yaml: content
 			name:       "controller concurrency config",
 			configFile: controllerConcurrencyConfig,
 			wantConfiguration: configapi.Configuration{
+				Accelerators:     defaultAccelerators,
 				TypeMeta:         typeMeta,
 				Webhook:          defaultWebhook,
 				Metrics:          defaultMetrics,
@@ -506,6 +544,7 @@ this is not: valid: yaml: content
 			name:       "cert management with custom names",
 			configFile: certManagementCustomConfig,
 			wantConfiguration: configapi.Configuration{
+				Accelerators:     defaultAccelerators,
 				TypeMeta:         typeMeta,
 				Webhook:          defaultWebhook,
 				Metrics:          defaultMetrics,
@@ -524,6 +563,7 @@ this is not: valid: yaml: content
 			name:       "cert management disabled",
 			configFile: certManagementDisabledConfig,
 			wantConfiguration: configapi.Configuration{
+				Accelerators:     defaultAccelerators,
 				TypeMeta:         typeMeta,
 				Webhook:          defaultWebhook,
 				Metrics:          defaultMetrics,
@@ -542,8 +582,9 @@ this is not: valid: yaml: content
 			name:       "insecure metrics config",
 			configFile: insecureMetricsConfig,
 			wantConfiguration: configapi.Configuration{
-				TypeMeta: typeMeta,
-				Webhook:  defaultWebhook,
+				Accelerators: defaultAccelerators,
+				TypeMeta:     typeMeta,
+				Webhook:      defaultWebhook,
 				Metrics: configapi.ControllerMetrics{
 					BindAddress:   ":8080",
 					SecureServing: ptr.To(false),
@@ -572,7 +613,8 @@ this is not: valid: yaml: content
 			name:       "webhook host config",
 			configFile: webhookHostConfig,
 			wantConfiguration: configapi.Configuration{
-				TypeMeta: typeMeta,
+				Accelerators: defaultAccelerators,
+				TypeMeta:     typeMeta,
 				Webhook: configapi.ControllerWebhook{
 					Port: ptr.To[int32](9443),
 					Host: ptr.To("localhost"),
@@ -602,6 +644,7 @@ this is not: valid: yaml: content
 			name:       "status server config",
 			configFile: statusServerConfig,
 			wantConfiguration: configapi.Configuration{
+				Accelerators:     defaultAccelerators,
 				TypeMeta:         typeMeta,
 				Webhook:          defaultWebhook,
 				Metrics:          defaultMetrics,
@@ -632,9 +675,10 @@ this is not: valid: yaml: content
 			name:       "health config with custom endpoints",
 			configFile: healthConfig,
 			wantConfiguration: configapi.Configuration{
-				TypeMeta: typeMeta,
-				Webhook:  defaultWebhook,
-				Metrics:  defaultMetrics,
+				Accelerators: defaultAccelerators,
+				TypeMeta:     typeMeta,
+				Webhook:      defaultWebhook,
+				Metrics:      defaultMetrics,
 				Health: configapi.ControllerHealth{
 					HealthProbeBindAddress: ":9090",
 					ReadinessEndpointName:  "ready",
@@ -662,7 +706,8 @@ this is not: valid: yaml: content
 			name:       "complete configuration",
 			configFile: completeConfig,
 			wantConfiguration: configapi.Configuration{
-				TypeMeta: typeMeta,
+				Accelerators: defaultAccelerators,
+				TypeMeta:     typeMeta,
 				Webhook: configapi.ControllerWebhook{
 					Port: ptr.To[int32](9443),
 					Host: ptr.To("0.0.0.0"),
@@ -743,6 +788,28 @@ this is not: valid: yaml: content
 		{
 			name:       "negative QPS",
 			configFile: negativeQPSConfig,
+			wantErr:    true,
+		},
+		{
+			name:       "accelerators config replaces the default resource names",
+			configFile: acceleratorsConfig,
+			wantConfiguration: configapi.Configuration{
+				TypeMeta:         typeMeta,
+				Webhook:          defaultWebhook,
+				Metrics:          defaultMetrics,
+				Health:           defaultHealth,
+				CertManagement:   defaultCertManagement,
+				ClientConnection: defaultClientConnection,
+				StatusServer:     defaultStatusServer,
+				Accelerators: &configapi.Accelerators{
+					ResourceNames: []string{"nvidia.com/mig-*", "example.com/npu"},
+				},
+			},
+			wantOptions: defaultOptions,
+		},
+		{
+			name:       "invalid accelerator resource name",
+			configFile: invalidAcceleratorsConfig,
 			wantErr:    true,
 		},
 	}

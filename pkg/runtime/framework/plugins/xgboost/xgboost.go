@@ -35,15 +35,17 @@ import (
 	"github.com/kubeflow/trainer/v2/pkg/runtime/framework"
 )
 
-type XGBoost struct{}
+type XGBoost struct {
+	accelerators *runtime.AcceleratorResources
+}
 
 var _ framework.EnforceMLPolicyPlugin = (*XGBoost)(nil)
 var _ framework.CustomValidationPlugin = (*XGBoost)(nil)
 
 const Name = "XGBoost"
 
-func New(context.Context, client.Client, client.FieldIndexer, *configapi.Configuration) (framework.Plugin, error) {
-	return &XGBoost{}, nil
+func New(_ context.Context, _ client.Client, _ client.FieldIndexer, cfg *configapi.Configuration) (framework.Plugin, error) {
+	return &XGBoost{accelerators: runtime.AcceleratorResourcesFromConfig(cfg)}, nil
 }
 
 func (x *XGBoost) Name() string {
@@ -111,7 +113,7 @@ func (x *XGBoost) EnforceMLPolicy(info *runtime.Info, trainJob *trainer.TrainJob
 			resourcesPerNode = ptr.Deref(jobTrainer.ResourcesPerNode, corev1.ResourceRequirements{})
 		}
 		// Step 3: Derive GPU count from the final resolved resources.
-		if gpuCount := runtime.GetNumGPUPerNode(&resourcesPerNode); gpuCount > 0 {
+		if gpuCount := x.accelerators.NumPerNode(&resourcesPerNode); gpuCount > 0 {
 			numWorkersPerNode = int32(gpuCount)
 		}
 		totalWorkers := numNodes * numWorkersPerNode

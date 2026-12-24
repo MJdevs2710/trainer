@@ -79,6 +79,13 @@ data:
       qps: {{ .Values.manager.config.statusServer.qps }}
       burst: {{ .Values.manager.config.statusServer.burst }}
 
+    {{- with .Values.manager.config.accelerators.resourceNames }}
+
+    # Accelerator configuration
+    accelerators:
+      resourceNames:{{ toYaml . | nindent 8 }}
+    {{- end }}
+
     {{ with .Values.manager.config.featureGates }}
     # Feature gates
     featureGates: {{ toYaml . | nindent 6 }}

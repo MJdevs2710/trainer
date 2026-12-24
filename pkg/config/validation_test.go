@@ -278,6 +278,32 @@ func TestValidate(t *testing.T) {
 			},
 			wantErr: nil,
 		},
+		"valid accelerator resource names and prefixes": {
+			cfg: &configapi.Configuration{
+				Accelerators: &configapi.Accelerators{
+					ResourceNames: []string{"nvidia.com/mig-*", "habana.ai/gaudi", "example.com/*"},
+				},
+			},
+		},
+		"valid empty accelerator resource names": {
+			cfg: &configapi.Configuration{
+				Accelerators: &configapi.Accelerators{ResourceNames: []string{}},
+			},
+		},
+		"invalid accelerator resource names": {
+			cfg: &configapi.Configuration{
+				Accelerators: &configapi.Accelerators{
+					ResourceNames: []string{"npu", "example.com/*npu", "*", "example.com/npu", "example.com/npu", "example.com/n p u"},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "accelerators.resourceNames[0]"},
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "accelerators.resourceNames[1]"},
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "accelerators.resourceNames[2]"},
+				&field.Error{Type: field.ErrorTypeDuplicate, Field: "accelerators.resourceNames[4]"},
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "accelerators.resourceNames[5]"},
+			},
+		},
 		"multiple validation errors": {
 			cfg: &configapi.Configuration{
 				Webhook: configapi.ControllerWebhook{

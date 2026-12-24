@@ -32,6 +32,7 @@ import (
 	"k8s.io/utils/ptr"
 	jobsetv1alpha2ac "sigs.k8s.io/jobset/client-go/applyconfiguration/jobset/v1alpha2"
 
+	configapi "github.com/kubeflow/trainer/v2/pkg/apis/config/v1alpha1"
 	trainer "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	"github.com/kubeflow/trainer/v2/pkg/constants"
 )
@@ -396,16 +397,81 @@ func MaxTrainJobNameLength(info *Info, trainJob *trainer.TrainJob) int {
 // devices, such as nvidia.com/gpumem, nvidia.com/gpumem-percentage or volcano.sh/vgpu-cores.
 var nonDeviceCountHints = []string{"mem", "core", "percentage", "tile"}
 
-// GetNumGPUPerNode returns the GPU count if found in container resources.
-// Requests take precedence over limits.
+var defaultAcceleratorResources = NewAcceleratorResources(configapi.DefaultAcceleratorResourceNames)
+
+// AcceleratorResources recognises accelerator devices in container resources.
+//
+// A resource is counted as an accelerator device when its name is one of the configured names,
+// or starts with one of the configured prefixes. When none of the requested resources match,
+// a resource whose name contains "gpu" is counted instead, so that GPUs and custom device
+// plugins such as example.com/gpu keep working without being listed.
+type AcceleratorResources struct {
+	names    sets.Set[corev1.ResourceName]
+	prefixes []string
+}
+
+// NewAcceleratorResources returns an AcceleratorResources that recognises the given resource
+// names. An entry ending in "*" is treated as a prefix.
+func NewAcceleratorResources(resourceNames []string) *AcceleratorResources {
+	a := &AcceleratorResources{names: sets.New[corev1.ResourceName]()}
+	for _, name := range resourceNames {
+		if prefix, isPrefix := strings.CutSuffix(name, "*"); isPrefix {
+			a.prefixes = append(a.prefixes, prefix)
+		} else {
+			a.names.Insert(corev1.ResourceName(name))
+		}
+	}
+	return a
+}
+
+// AcceleratorResourcesFromConfig returns the AcceleratorResources configured in
+// cfg.accelerators.resourceNames, or the defaults when it is not set.
+func AcceleratorResourcesFromConfig(cfg *configapi.Configuration) *AcceleratorResources {
+	if cfg == nil || cfg.Accelerators == nil || cfg.Accelerators.ResourceNames == nil {
+		return defaultAcceleratorResources
+	}
+	return NewAcceleratorResources(cfg.Accelerators.ResourceNames)
+}
+
+// GetNumGPUPerNode returns the number of accelerator devices found in container resources,
+// using configapi.DefaultAcceleratorResourceNames.
 func GetNumGPUPerNode(res *corev1.ResourceRequirements) int {
+	return defaultAcceleratorResources.NumPerNode(res)
+}
+
+// UnrecognizedExtendedResources returns the extended resources in res that are not counted as
+// accelerator devices with configapi.DefaultAcceleratorResourceNames.
+func UnrecognizedExtendedResources(res *corev1.ResourceRequirements) []corev1.ResourceName {
+	return defaultAcceleratorResources.UnrecognizedExtendedResources(res)
+}
+
+// NumPerNode returns the number of accelerator devices found in container resources.
+// Requests take precedence over limits.
+func (a *AcceleratorResources) NumPerNode(res *corev1.ResourceRequirements) int {
 	if res == nil {
 		return 0
 	}
-	if gpuQ := numGPU(res.Requests); gpuQ > 0 {
-		return gpuQ
+	if n := a.count(res.Requests); n > 0 {
+		return n
 	}
-	return numGPU(res.Limits)
+	return a.count(res.Limits)
+}
+
+// count returns the number of accelerator devices requested in resourceList.
+//
+// Every configured resource counts, so two MIG profiles requested together are two devices.
+// When none is requested, the first resource whose name contains "gpu" is used; see numGPU.
+func (a *AcceleratorResources) count(resourceList corev1.ResourceList) int {
+	total := 0
+	for name, q := range resourceList {
+		if a.isConfigured(name) {
+			total += int(q.Value())
+		}
+	}
+	if total > 0 {
+		return total
+	}
+	return numGPU(resourceList)
 }
 
 // numGPU returns the number of GPU devices requested in resourceList.
@@ -427,6 +493,45 @@ func numGPU(resourceList corev1.ResourceList) int {
 		}
 	}
 	return 0
+}
+
+// Recognizes reports whether name is counted as an accelerator device.
+func (a *AcceleratorResources) Recognizes(name corev1.ResourceName) bool {
+	return a.isConfigured(name) || isGPUDeviceCount(name)
+}
+
+func (a *AcceleratorResources) isConfigured(name corev1.ResourceName) bool {
+	if a == nil {
+		a = defaultAcceleratorResources
+	}
+	if a.names.Has(name) {
+		return true
+	}
+	for _, prefix := range a.prefixes {
+		// Skip names such as <prefix>memory, which are not device counts.
+		if suffix, found := strings.CutPrefix(name.String(), prefix); found && len(suffix) > 0 && !hasNonDeviceCountHint(suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// UnrecognizedExtendedResources returns, in sorted order, the extended resources in res that
+// are not counted as accelerator devices, for example rdma/hca_shared_devices_a or a custom
+// device plugin that is not configured.
+func (a *AcceleratorResources) UnrecognizedExtendedResources(res *corev1.ResourceRequirements) []corev1.ResourceName {
+	if res == nil {
+		return nil
+	}
+	unrecognized := sets.New[corev1.ResourceName]()
+	for _, list := range []corev1.ResourceList{res.Requests, res.Limits} {
+		for name := range list {
+			if isExtendedResourceName(name) && !a.Recognizes(name) {
+				unrecognized.Insert(name)
+			}
+		}
+	}
+	return sets.List(unrecognized)
 }
 
 // HasGPUResource reports whether res requests a positive quantity of any resource whose name
@@ -467,24 +572,6 @@ func hasNonDeviceCountHint(name string) bool {
 	return slices.ContainsFunc(nonDeviceCountHints, func(hint string) bool {
 		return strings.Contains(name, hint)
 	})
-}
-
-// UnrecognizedExtendedResources returns, in sorted order, the extended resources in res that
-// are not counted as accelerator devices, for example rdma/hca_shared_devices_a or
-// nvidia.com/mig-1g.10gb.
-func UnrecognizedExtendedResources(res *corev1.ResourceRequirements) []corev1.ResourceName {
-	if res == nil {
-		return nil
-	}
-	unrecognized := sets.New[corev1.ResourceName]()
-	for _, list := range []corev1.ResourceList{res.Requests, res.Limits} {
-		for name := range list {
-			if isExtendedResourceName(name) && !isGPUDeviceCount(name) {
-				unrecognized.Insert(name)
-			}
-		}
-	}
-	return sets.List(unrecognized)
 }
 
 // isExtendedResourceName mirrors the Kubernetes definition: a name that is fully qualified

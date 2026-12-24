@@ -32,7 +32,7 @@ import (
 	"github.com/kubeflow/trainer/v2/pkg/runtime"
 )
 
-func validateTorchTune(runtimeInfo *runtime.Info, newObj *trainer.TrainJob) (admission.Warnings, field.ErrorList) {
+func validateTorchTune(runtimeInfo *runtime.Info, newObj *trainer.TrainJob, accelerators *runtime.AcceleratorResources) (admission.Warnings, field.ErrorList) {
 	var allErrs field.ErrorList
 	specPath := field.NewPath("spec")
 
@@ -59,7 +59,7 @@ func validateTorchTune(runtimeInfo *runtime.Info, newObj *trainer.TrainJob) (adm
 	if jobTrainer := newObj.Spec.Trainer; jobTrainer != nil && jobTrainer.ResourcesPerNode != nil {
 		resourcesPerNode = ptr.Deref(jobTrainer.ResourcesPerNode, corev1.ResourceRequirements{})
 	}
-	_, config := getRecipeAndConfig(numNodes, numProcPerNode, runtime.GetNumGPUPerNode(&resourcesPerNode), newObj)
+	_, config := getRecipeAndConfig(numNodes, numProcPerNode, accelerators.NumPerNode(&resourcesPerNode), newObj)
 	if strings.Contains(config, constants.TorchTuneQLoRAFinetuneDistributedConfigSuffix) {
 		if model == constants.TORCHTUNE_MODEL_QWEN2_5_1_5B {
 			allErrs = append(allErrs, field.Invalid(runtimeRefNamePath, newObj.Spec.RuntimeRef.Name, fmt.Sprintf("QLoRA is not supported for %v model", model)))

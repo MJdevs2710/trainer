@@ -38,7 +38,9 @@ import (
 	"github.com/kubeflow/trainer/v2/pkg/runtime/framework"
 )
 
-type Torch struct{}
+type Torch struct {
+	accelerators *runtime.AcceleratorResources
+}
 
 // draNumProcPerNodeWarning is emitted on create when the node container has DRA claims but no
 // extended GPU resource and numProcPerNode is not set: the GPU count is not derived from the
@@ -52,15 +54,16 @@ const draNumProcPerNodeWarning = "spec.trainer.numProcPerNode is not set and the
 // one process per CPU even if one of those resources is an accelerator device.
 const unrecognizedAcceleratorWarningFmt = "spec.trainer.numProcPerNode is not set and none of the extended resources %v " +
 	"is a recognised accelerator, so torchrun will use the CPU count. " +
-	"Set numProcPerNode explicitly if any of them is an accelerator device"
+	"Set numProcPerNode explicitly, or ask the cluster administrator to add the accelerator to " +
+	"accelerators.resourceNames in the Trainer controller configuration"
 
 var _ framework.EnforceMLPolicyPlugin = (*Torch)(nil)
 var _ framework.CustomValidationPlugin = (*Torch)(nil)
 
 const Name = "Torch"
 
-func New(context.Context, client.Client, client.FieldIndexer, *configapi.Configuration) (framework.Plugin, error) {
-	return &Torch{}, nil
+func New(_ context.Context, _ client.Client, _ client.FieldIndexer, cfg *configapi.Configuration) (framework.Plugin, error) {
+	return &Torch{accelerators: runtime.AcceleratorResourcesFromConfig(cfg)}, nil
 }
 
 func (t *Torch) Name() string {
@@ -98,7 +101,7 @@ func (t *Torch) Validate(_ context.Context, runtimeInfo *runtime.Info, oldObj, n
 		// Check supported pretrained models for torchtune.
 		// TODO(Electronic-Waste): Add more validation for torchtune when we support more arguments.
 		if slices.Equal(newObj.Spec.Trainer.Command, constants.TorchTuneEntrypoint) {
-			_, torchTuneErrs := validateTorchTune(runtimeInfo, newObj)
+			_, torchTuneErrs := validateTorchTune(runtimeInfo, newObj, t.accelerators)
 			allErrs = append(allErrs, torchTuneErrs...)
 		}
 	}
@@ -113,10 +116,10 @@ func (t *Torch) Validate(_ context.Context, runtimeInfo *runtime.Info, oldObj, n
 			resourcesPerNode = *jobTrainer.ResourcesPerNode
 		}
 		numProcPerNodeSet := newObj.Spec.Trainer != nil && newObj.Spec.Trainer.NumProcPerNode != nil
-		if !numProcPerNodeSet && runtime.GetNumGPUPerNode(&resourcesPerNode) == 0 && !runtime.HasGPUResource(&resourcesPerNode) {
+		if !numProcPerNodeSet && t.accelerators.NumPerNode(&resourcesPerNode) == 0 && !runtime.HasGPUResource(&resourcesPerNode) {
 			if runtimeRes != nil && len(runtimeRes.Claims) > 0 {
 				warnings = append(warnings, draNumProcPerNodeWarning)
-			} else if unrecognized := runtime.UnrecognizedExtendedResources(&resourcesPerNode); len(unrecognized) > 0 {
+			} else if unrecognized := t.accelerators.UnrecognizedExtendedResources(&resourcesPerNode); len(unrecognized) > 0 {
 				warnings = append(warnings, fmt.Sprintf(unrecognizedAcceleratorWarningFmt, unrecognized))
 			}
 		}
@@ -166,10 +169,17 @@ func (t *Torch) EnforceMLPolicy(info *runtime.Info, trainJob *trainer.TrainJob) 
 	if jobTrainer := trainJob.Spec.Trainer; jobTrainer != nil && jobTrainer.ResourcesPerNode != nil {
 		resourcesPerNode = ptr.Deref(jobTrainer.ResourcesPerNode, corev1.ResourceRequirements{})
 	}
-	gpuQ := runtime.GetNumGPUPerNode(&resourcesPerNode)
-	// If no GPU is set in resource, calculate numProcPerNode based on CPU.
-	if numProcPerNode.String() == "auto" && gpuQ == 0 && !runtime.HasGPUResource(&resourcesPerNode) {
-		numProcPerNode = intstr.FromInt(max(1, getNumCPUPerNode(&resourcesPerNode)))
+	gpuQ := t.accelerators.NumPerNode(&resourcesPerNode)
+	// Keep "auto" for GPUs, so torchrun starts one process per visible GPU. Other accelerators,
+	// such as MIG slices, Gaudi or Neuron, get one process per device explicitly, since torchrun's
+	// "auto" falls back to the node's CPU count for devices that torch.accelerator does not detect.
+	// Without any accelerator, calculate numProcPerNode based on CPU.
+	if numProcPerNode.String() == "auto" && !runtime.HasGPUResource(&resourcesPerNode) {
+		if gpuQ > 0 {
+			numProcPerNode = intstr.FromInt(gpuQ)
+		} else {
+			numProcPerNode = intstr.FromInt(max(1, getNumCPUPerNode(&resourcesPerNode)))
+		}
 	}
 
 	// Update envs for Info object.

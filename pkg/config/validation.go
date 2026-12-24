@@ -17,6 +17,10 @@ limitations under the License.
 package config
 
 import (
+	"strings"
+
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 
@@ -76,5 +80,36 @@ func validate(cfg *configapi.Configuration) field.ErrorList {
 	// instead of silently ignoring the unrecognized values.
 	allErrs = append(allErrs, tlsconfig.Validate(cfg.TLS, field.NewPath("tls"))...)
 
+	if cfg.Accelerators != nil {
+		allErrs = append(allErrs, validateAcceleratorResourceNames(cfg.Accelerators.ResourceNames, field.NewPath("accelerators", "resourceNames"))...)
+	}
+
+	return allErrs
+}
+
+// validateAcceleratorResourceNames checks that every entry is a qualified extended resource
+// name, optionally ending in "*" to match a prefix, and that no entry is repeated.
+func validateAcceleratorResourceNames(resourceNames []string, fldPath *field.Path) field.ErrorList {
+	var allErrs field.ErrorList
+	seen := sets.New[string]()
+	for i, name := range resourceNames {
+		if seen.Has(name) {
+			allErrs = append(allErrs, field.Duplicate(fldPath.Index(i), name))
+			continue
+		}
+		seen.Insert(name)
+		// A prefix such as nvidia.com/mig-* is valid when completing it gives a valid name.
+		qualifiedName := name
+		if prefix, isPrefix := strings.CutSuffix(name, "*"); isPrefix {
+			qualifiedName = prefix + "x"
+		}
+		if !strings.Contains(qualifiedName, "/") {
+			allErrs = append(allErrs, field.Invalid(fldPath.Index(i), name, "must be an extended resource name of the form <domain>/<name>"))
+			continue
+		}
+		for _, msg := range validation.IsQualifiedName(qualifiedName) {
+			allErrs = append(allErrs, field.Invalid(fldPath.Index(i), name, msg))
+		}
+	}
 	return allErrs
 }

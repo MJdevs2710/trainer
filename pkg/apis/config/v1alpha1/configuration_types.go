@@ -73,6 +73,34 @@ type Configuration struct {
 	// tls contains TLS configuration for the controller manager servers.
 	// +optional
 	TLS *TLSOptions `json:"tls,omitempty"`
+
+	// accelerators configures how the ML policy plugins recognise accelerator devices in
+	// resourcesPerNode when they derive the number of processes per node, for example
+	// PET_NPROC_PER_NODE for Torch or the hostfile slots for MPI.
+	// +optional
+	Accelerators *Accelerators `json:"accelerators,omitempty"`
+}
+
+// Accelerators configures how accelerator devices are recognised in container resources.
+type Accelerators struct {
+	// resourceNames lists the extended resources that are counted as accelerator devices.
+	// An entry ending in "*" matches every resource name with that prefix, except names that
+	// denote memory, cores, tiles or percentages. The device count is the sum of all matching
+	// resources, so requesting nvidia.com/mig-1g.10gb: 1 and nvidia.com/mig-2g.20gb: 1 counts
+	// two devices.
+	//
+	// Resources whose names contain "gpu", such as nvidia.com/gpu or amd.com/gpu, are counted
+	// when none of these resources is requested, so they do not need to be listed.
+	//
+	// Setting this field replaces the defaults; include them to keep recognising those devices.
+	// Defaults to ["nvidia.com/mig-*", "habana.ai/gaudi", "aws.amazon.com/neuron",
+	// "aws.amazon.com/neuroncore", "aws.amazon.com/neurondevice"].
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
+	ResourceNames []string `json:"resourceNames,omitempty"`
 }
 
 // ControllerWebhook defines the webhook server for the controller.

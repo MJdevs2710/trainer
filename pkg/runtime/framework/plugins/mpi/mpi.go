@@ -52,8 +52,9 @@ import (
 // TODO : Support MPICH and IntelMPI implementations.
 
 type MPI struct {
-	client client.Client
-	scheme *apiruntime.Scheme
+	client       client.Client
+	scheme       *apiruntime.Scheme
+	accelerators *runtime.AcceleratorResources
 }
 
 var _ framework.CustomValidationPlugin = (*MPI)(nil)
@@ -66,10 +67,11 @@ const Name = "MPI"
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=create;get;list;watch;update;patch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=create;get;list;watch;update;patch
 
-func New(_ context.Context, client client.Client, _ client.FieldIndexer, _ *configapi.Configuration) (framework.Plugin, error) {
+func New(_ context.Context, client client.Client, _ client.FieldIndexer, cfg *configapi.Configuration) (framework.Plugin, error) {
 	return &MPI{
-		client: client,
-		scheme: client.Scheme(),
+		accelerators: runtime.AcceleratorResourcesFromConfig(cfg),
+		client:       client,
+		scheme:       client.Scheme(),
 	}, nil
 }
 
@@ -148,7 +150,7 @@ func (m *MPI) EnforceMLPolicy(info *runtime.Info, trainJob *trainer.TrainJob) er
 		if jobTrainer := trainJob.Spec.Trainer; jobTrainer != nil && jobTrainer.ResourcesPerNode != nil {
 			resourcesPerNode = ptr.Deref(jobTrainer.ResourcesPerNode, corev1.ResourceRequirements{})
 		}
-		if gpuQ := runtime.GetNumGPUPerNode(&resourcesPerNode); gpuQ > 1 {
+		if gpuQ := m.accelerators.NumPerNode(&resourcesPerNode); gpuQ > 1 {
 			info.RuntimePolicy.MLPolicySource.MPI.NumProcPerNode = ptr.To(int32(gpuQ))
 		}
 	}

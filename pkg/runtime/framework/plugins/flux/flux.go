@@ -85,14 +85,16 @@ var _ framework.WatchExtensionPlugin = (*Flux)(nil)
 const Name = "Flux"
 
 type Flux struct {
-	client client.Client
-	scheme *apiruntime.Scheme
+	client       client.Client
+	scheme       *apiruntime.Scheme
+	accelerators *runtime.AcceleratorResources
 }
 
-func New(_ context.Context, client client.Client, _ client.FieldIndexer, _ *configapi.Configuration) (framework.Plugin, error) {
+func New(_ context.Context, client client.Client, _ client.FieldIndexer, cfg *configapi.Configuration) (framework.Plugin, error) {
 	return &Flux{
-		client: client,
-		scheme: client.Scheme(),
+		accelerators: runtime.AcceleratorResourcesFromConfig(cfg),
+		client:       client,
+		scheme:       client.Scheme(),
 	}, nil
 }
 
@@ -431,7 +433,7 @@ func (f *Flux) generateFluxEntrypoint(trainJob *trainer.TrainJob, info *runtime.
 	if jobTrainer := trainJob.Spec.Trainer; jobTrainer != nil && jobTrainer.ResourcesPerNode != nil {
 		resourcesPerNode = ptr.Deref(jobTrainer.ResourcesPerNode, corev1.ResourceRequirements{})
 	}
-	gpus := runtime.GetNumGPUPerNode(&resourcesPerNode)
+	gpus := f.accelerators.NumPerNode(&resourcesPerNode)
 
 	// Resource file for cluster includes GPUs or not
 	// flux R encode --hosts=${hosts} --cores=0-1 --gpu=0

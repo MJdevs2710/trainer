@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 	jobsetv1alpha2ac "sigs.k8s.io/jobset/client-go/applyconfiguration/jobset/v1alpha2"
 
+	configapi "github.com/kubeflow/trainer/v2/pkg/apis/config/v1alpha1"
 	trainer "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	"github.com/kubeflow/trainer/v2/pkg/constants"
 	"github.com/kubeflow/trainer/v2/pkg/runtime"
@@ -1785,9 +1786,28 @@ func TestValidate(t *testing.T) {
 
 func TestMPIEnforceMLPolicyNumProcPerNode(t *testing.T) {
 	cases := map[string]struct {
+		cfg                *configapi.Configuration
 		limits             corev1.ResourceList
 		wantNumProcPerNode int32
 	}{
+		"slots follow the Gaudi count": {
+			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "habana.ai/gaudi": resource.MustParse("8")},
+			wantNumProcPerNode: 8,
+		},
+		"slots count every MIG profile": {
+			limits: corev1.ResourceList{
+				"nvidia.com/mig-1g.10gb": resource.MustParse("2"),
+				"nvidia.com/mig-3g.40gb": resource.MustParse("1"),
+			},
+			wantNumProcPerNode: 3,
+		},
+		"slots follow an accelerator added in the configuration": {
+			cfg: &configapi.Configuration{Accelerators: &configapi.Accelerators{
+				ResourceNames: []string{"example.com/npu"},
+			}},
+			limits:             corev1.ResourceList{"example.com/npu": resource.MustParse("4")},
+			wantNumProcPerNode: 4,
+		},
 		"slots follow the GPU count": {
 			limits:             corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "nvidia.com/gpu": resource.MustParse("4")},
 			wantNumProcPerNode: 4,
@@ -1811,7 +1831,7 @@ func TestMPIEnforceMLPolicyNumProcPerNode(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			_, ctx := ktesting.NewTestContext(t)
-			p, err := New(ctx, utiltesting.NewClientBuilder().Build(), nil, nil)
+			p, err := New(ctx, utiltesting.NewClientBuilder().Build(), nil, tc.cfg)
 			if err != nil {
 				t.Fatalf("Failed to initialize MPI plugin: %v", err)
 			}

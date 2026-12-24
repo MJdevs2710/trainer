@@ -28,6 +28,7 @@ import (
 	gocmp "github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apiruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -826,6 +827,48 @@ func TestEntrypointReturnsCommandStatus(t *testing.T) {
 			}
 			if code := exitErr.ExitCode(); code != tc.wantStatus {
 				t.Errorf("Expected the script to return status %d, got %d. Output:\n%s", tc.wantStatus, code, out)
+			}
+		})
+	}
+}
+
+func TestGenerateFluxEntrypointGPUs(t *testing.T) {
+	cases := map[string]struct {
+		limits    corev1.ResourceList
+		wantFlags string
+	}{
+		"no accelerator": {
+			limits:    corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16")},
+			wantFlags: "-N 1 -n 1",
+		},
+		"GPU": {
+			limits:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("2")},
+			wantFlags: "-N 1 -n 1 -g 2",
+		},
+		"MIG slice": {
+			limits:    corev1.ResourceList{"nvidia.com/mig-1g.10gb": resource.MustParse("1")},
+			wantFlags: "-N 1 -n 1 -g 1",
+		},
+		"RDMA device on a CPU job": {
+			limits:    corev1.ResourceList{"rdma/hca_shared_devices_a": resource.MustParse("1")},
+			wantFlags: "-N 1 -n 1",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := &Flux{}
+			info := runtime.NewInfo(
+				runtime.WithMLPolicySource(utiltesting.MakeMLPolicyWrapper().
+					WithMLPolicySource(*utiltesting.MakeMLPolicySourceWrapper().FluxPolicy(ptr.To[int32](1)).Obj()).
+					Obj(),
+				),
+			)
+			trainJob := utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
+				Trainer(&trainer.Trainer{ResourcesPerNode: &corev1.ResourceRequirements{Limits: tc.limits}}).
+				Obj()
+			entrypoint := f.generateFluxEntrypoint(trainJob, info, 1)
+			if !strings.Contains(entrypoint, fmt.Sprintf("flags=%q", tc.wantFlags+"  ")) {
+				t.Errorf("Flux entrypoint does not contain flags %q:\n%s", tc.wantFlags, entrypoint)
 			}
 		})
 	}

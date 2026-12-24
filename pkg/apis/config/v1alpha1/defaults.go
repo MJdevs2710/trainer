@@ -17,8 +17,21 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"slices"
+
 	"k8s.io/utils/ptr"
 )
+
+// DefaultAcceleratorResourceNames are the extended resources counted as accelerator devices
+// when accelerators.resourceNames is not set. Each NVIDIA MIG profile exposed by the "mixed"
+// strategy, such as nvidia.com/mig-1g.10gb, counts as a device.
+var DefaultAcceleratorResourceNames = []string{
+	"nvidia.com/mig-*",
+	"habana.ai/gaudi",
+	"aws.amazon.com/neuron",
+	"aws.amazon.com/neuroncore",
+	"aws.amazon.com/neurondevice",
+}
 
 // SetDefaults_Configuration sets default values for Configuration.
 func SetDefaults_Configuration(cfg *Configuration) {
@@ -78,5 +91,11 @@ func SetDefaults_Configuration(cfg *Configuration) {
 	}
 	if cfg.StatusServer.Burst == nil {
 		cfg.StatusServer.Burst = ptr.To[int32](10)
+	}
+	if cfg.Accelerators == nil {
+		cfg.Accelerators = &Accelerators{}
+	}
+	if cfg.Accelerators.ResourceNames == nil {
+		cfg.Accelerators.ResourceNames = slices.Clone(DefaultAcceleratorResourceNames)
 	}
 }

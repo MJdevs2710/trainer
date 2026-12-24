@@ -171,6 +171,11 @@ manager:
       qps: 5
       # -- Burst rate limit for the TrainJob status server API client, used for both token reviews and status updates
       burst: 10
+    accelerators:
+      # -- Extended resources counted as accelerator devices when deriving the number of processes per node.
+      # An entry ending in `*` matches a prefix. Resources whose names contain `gpu` are always counted.
+      # Leave empty to use the controller defaults (NVIDIA MIG, Intel Gaudi and AWS Neuron).
+      resourceNames: []
     featureGates: {}
 
   # -- PodDisruptionBudget for manager pods. Disabled by default (no behavior change).

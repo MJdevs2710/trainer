@@ -33,6 +33,7 @@ import (
 	"k8s.io/utils/ptr"
 	jobsetv1alpha2ac "sigs.k8s.io/jobset/client-go/applyconfiguration/jobset/v1alpha2"
 
+	configapi "github.com/kubeflow/trainer/v2/pkg/apis/config/v1alpha1"
 	trainer "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	"github.com/kubeflow/trainer/v2/pkg/constants"
 	"github.com/kubeflow/trainer/v2/pkg/runtime"
@@ -1117,9 +1118,25 @@ func TestXGBoostEnforceMLPolicy(t *testing.T) {
 
 func TestXGBoostEnforceMLPolicyNumWorker(t *testing.T) {
 	cases := map[string]struct {
+		cfg           *configapi.Configuration
 		limits        corev1.ResourceList
 		wantNumWorker string
 	}{
+		"one worker per Neuron device": {
+			limits:        corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "aws.amazon.com/neuron": resource.MustParse("2")},
+			wantNumWorker: "4",
+		},
+		"one worker per MIG slice": {
+			limits:        corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "nvidia.com/mig-1g.10gb": resource.MustParse("1")},
+			wantNumWorker: "2",
+		},
+		"one worker per accelerator added in the configuration": {
+			cfg: &configapi.Configuration{Accelerators: &configapi.Accelerators{
+				ResourceNames: []string{"example.com/npu"},
+			}},
+			limits:        corev1.ResourceList{"example.com/npu": resource.MustParse("3")},
+			wantNumWorker: "6",
+		},
 		"one worker per GPU": {
 			limits:        corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), "nvidia.com/gpu": resource.MustParse("4")},
 			wantNumWorker: "8",
@@ -1143,7 +1160,7 @@ func TestXGBoostEnforceMLPolicyNumWorker(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			_, ctx := ktesting.NewTestContext(t)
-			p, err := New(ctx, utiltesting.NewClientBuilder().Build(), nil, nil)
+			p, err := New(ctx, utiltesting.NewClientBuilder().Build(), nil, tc.cfg)
 			if err != nil {
 				t.Fatalf("Failed to initialize XGBoost plugin: %v", err)
 			}
